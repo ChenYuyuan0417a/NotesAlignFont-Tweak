@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 jobs:
   build:
@@ -21,10 +22,18 @@ jobs:
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           echo "SDK: ${SDK}"
           mkdir -p dist
+          set +e
           clang -target arm64-apple-ios16.0 -isysroot "${SDK}" -arch arm64 \
             -dynamiclib -fobjc-arc -Os \
+            -F"${SDK}/System/Library/Frameworks" \
             -framework Foundation -framework UIKit -framework CoreText \
-            Tweak.mm -o dist/NotesAlignFont.dylib
+            Tweak.mm -o dist/NotesAlignFont.dylib 2>&1 | tee build.log
+          CODE=${PIPESTATUS[0]}
+          set -e
+          if [ "$CODE" -ne 0 ]; then
+            gh issue create --title "Build log run #${{ github.run_number }}" --body-file build.log || true
+            exit "$CODE"
+          fi
           ls -la dist
           otool -L dist/NotesAlignFont.dylib
           lipo -info dist/NotesAlignFont.dylib
