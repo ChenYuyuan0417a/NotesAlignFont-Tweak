@@ -2,10 +2,7 @@
 //  Tweak.mm
 //  NotesAlignFont — 备忘录正文两端对齐 + 本地自定义字体。
 //  纯 Objective-C 运行时方法替换，不依赖 CydiaSubstrate / ElleKit，
-//  编译为独立 dylib，供 TrollStore 注入器载入备忘录进程。
-//
-//  交互方式：备忘录启动后弹出提示框，点「点击生效」按钮启用；
-//  未启用前不改动任何文本。
+//  编译为独立 dylib，供 TrollStore 注入器载入目标 App 进程。
 //
 
 #import <Foundation/Foundation.h>
@@ -19,12 +16,10 @@
 
 static volatile BOOL gEnabled = NO;
 
-#pragma mark - 进程守卫
+#pragma mark - 字体缓存
 
-static BOOL NAFInNotes(void) {
-    NSString *bid = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
-    return [bid isEqualToString:@"com.apple.Notes"] || [bid hasSuffix:@".Notes"];
-}
+static NSString *gCachedPicked = nil;
+static BOOL gFontCacheLoaded = NO;
 
 #pragma mark - 字体目录发现
 
@@ -58,56 +53,60 @@ static NSArray<NSURL *> *NAFFontFolders(void) {
     return folders;
 }
 
-// 注册目录内全部字体，返回最终选用字体的 PostScript 名。
-static NSString *NAFPickedPostScriptName(void) {
-    static NSString *picked = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        NSMutableSet<NSString *> *psNames = [NSMutableSet set];
-        NSArray<NSString *> *exts = @[ @"ttf", @"otf", @"ttc" ];
-        NSFileManager *fm = [NSFileManager defaultManager];
+static void NAFLoadFontCache(void) {
+    gFontCacheLoaded = YES;
+    gCachedPicked = nil;
 
-        for (NSURL *folder in NAFFontFolders()) {
-            NSArray *files = [fm contentsOfDirectoryAtURL:folder
-                               includingPropertiesForKeys:nil
-                                                  options:NSDirectoryEnumerationSkipsHiddenFiles
-                                                    error:nil] ?: @[];
-            for (NSURL *url in files) {
-                if (![exts containsObject:url.pathExtension.lowercaseString]) continue;
+    NSMutableSet<NSString *> *psNames = [NSMutableSet set];
+    NSArray<NSString *> *exts = @[ @"ttf", @"otf", @"ttc" ];
+    NSFileManager *fm = [NSFileManager defaultManager];
 
-                CFErrorRef err = NULL;
-                CTFontManagerRegisterFontsForURL((__bridge CFURLRef)url, kCTFontManagerScopeProcess, &err);
-                if (err) CFRelease(err);
+    for (NSURL *folder in NAFFontFolders()) {
+        NSArray *files = [fm contentsOfDirectoryAtURL:folder
+                           includingPropertiesForKeys:nil
+                                              options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                error:nil] ?: @[];
+        for (NSURL *url in files) {
+            if (![exts containsObject:url.pathExtension.lowercaseString]) continue;
 
-                CFArrayRef descs = CTFontManagerCreateFontDescriptorsFromURL((__bridge CFURLRef)url);
-                if (!descs) continue;
-                for (id d in (__bridge NSArray *)descs) {
-                    CFTypeRef raw = CTFontDescriptorCopyAttribute((__bridge CTFontDescriptorRef)d, kCTFontNameAttribute);
-                    CFStringRef ps = (CFStringRef)raw;
-                    if (ps) {
-                        [psNames addObject:(__bridge_transfer NSString *)ps];
-                    }
-                }
-                CFRelease(descs);
+            CFErrorRef err = NULL;
+            CTFontManagerRegisterFontsForURL((__bridge CFURLRef)url, kCTFontManagerScopeProcess, &err);
+            if (err) CFRelease(err);
+
+            CFArrayRef descs = CTFontManagerCreateFontDescriptorsFromURL((__bridge CFURLRef)url);
+            if (!descs) continue;
+            for (id d in (__bridge NSArray *)descs) {
+                CFTypeRef raw = CTFontDescriptorCopyAttribute((__bridge CTFontDescriptorRef)d, kCTFontNameAttribute);
+                CFStringRef ps = (CFStringRef)raw;
+                if (ps) [psNames addObject:(__bridge_transfer NSString *)ps];
             }
+            CFRelease(descs);
         }
+    }
 
-        NSString *prefName = nil;
-        for (NSURL *folder in NAFFontFolders()) {
-            NSURL *pref = [folder URLByAppendingPathComponent:@"fontname.txt"];
-            NSString *name = [NSString stringWithContentsOfURL:pref encoding:NSUTF8StringEncoding error:nil];
-            name = [name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            if (name.length) { prefName = name; break; }
-        }
+    NSString *prefName = nil;
+    for (NSURL *folder in NAFFontFolders()) {
+        NSURL *pref = [folder URLByAppendingPathComponent:@"fontname.txt"];
+        NSString *name = [NSString stringWithContentsOfURL:pref encoding:NSUTF8StringEncoding error:nil];
+        name = [name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (name.length) { prefName = name; break; }
+    }
 
-        if (prefName.length && [psNames containsObject:prefName]) {
-            picked = prefName;
-        } else if (psNames.count) {
-            picked = [psNames anyObject];
-        }
-        NSLog(@"[NotesAlignFont] registered fonts: %@, picked: %@", psNames, picked ?: @"none");
-    });
-    return picked;
+    if (prefName.length && [psNames containsObject:prefName]) {
+        gCachedPicked = prefName;
+    } else if (psNames.count) {
+        gCachedPicked = [psNames anyObject];
+    }
+    NSLog(@"[NotesAlignFont] registered fonts: %@, picked: %@", psNames, gCachedPicked ?: @"none");
+}
+
+static NSString *NAFPickedPostScriptName(void) {
+    if (!gFontCacheLoaded) NAFLoadFontCache();
+    return gCachedPicked;
+}
+
+static void NAFResetFontCache(void) {
+    gFontCacheLoaded = NO;
 }
 
 #pragma mark - 富文本改写
@@ -201,11 +200,7 @@ static void NAFSwizzleSetter(Class cls) {
     IMP orig = method_getImplementation(m);
     IMP block = imp_implementationWithBlock(^(id view, NSAttributedString *text) {
         NSAttributedString *fixed = text;
-        @try {
-            fixed = NAFRewriteAttributedString(text);
-        } @catch (__unused NSException *exc) {
-            fixed = text;
-        }
+        @try { fixed = NAFRewriteAttributedString(text); } @catch (__unused NSException *exc) { fixed = text; }
         void (*call)(id, SEL, id) = (void (*)(id, SEL, id))orig;
         call(view, sel, fixed);
     });
@@ -222,11 +217,26 @@ static void NAFSwizzleTyping(Class cls) {
     IMP orig = method_getImplementation(m);
     IMP block = imp_implementationWithBlock(^(id view) {
         NSDictionary *attrs = ((NSDictionary *(*)(id, SEL))orig)(view, sel);
-        @try {
-            return NAFTypingAttributes(attrs);
-        } @catch (__unused NSException *exc) {
-            return attrs;
-        }
+        @try { return NAFTypingAttributes(attrs); } @catch (__unused NSException *exc) { return attrs; }
+    });
+    method_setImplementation(m, block);
+}
+
+static void NAFSwizzleTextStorage(void) {
+    Class cls = objc_getClass("NSTextStorage");
+    if (!cls) return;
+    SEL sel = @selector(setAttributedString:);
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    if (objc_getAssociatedObject(cls, sel)) return;
+    objc_setAssociatedObject(cls, sel, (__bridge id)(void *)1, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    IMP orig = method_getImplementation(m);
+    IMP block = imp_implementationWithBlock(^(id storage, NSAttributedString *text) {
+        NSAttributedString *fixed = text;
+        @try { fixed = NAFRewriteAttributedString(text); } @catch (__unused NSException *exc) { fixed = text; }
+        void (*call)(id, SEL, id) = (void (*)(id, SEL, id))orig;
+        call(storage, sel, fixed);
     });
     method_setImplementation(m, block);
 }
@@ -268,7 +278,7 @@ static void NAFSweepTextViews(void) {
     free(list);
 }
 
-#pragma mark - 弹窗与界面操作
+#pragma mark - 界面操作
 
 static UIWindow *NAFKeyWindow(void) {
     UIWindow *window = nil;
@@ -286,11 +296,16 @@ static UIWindow *NAFKeyWindow(void) {
     return window;
 }
 
+static UIViewController *NAFTopmostViewController(void) {
+    UIWindow *window = NAFKeyWindow();
+    UIViewController *top = window.rootViewController;
+    while (top.presentedViewController) top = top.presentedViewController;
+    return top;
+}
+
 static void NAFPresentAlert(NSString *title, NSString *message, NSArray<UIAlertAction *> *actions) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        UIWindow *window = NAFKeyWindow();
-        UIViewController *top = window.rootViewController;
-        while (top.presentedViewController) top = top.presentedViewController;
+        UIViewController *top = NAFTopmostViewController();
         if (!top) return;
 
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
@@ -319,6 +334,51 @@ static void NAFApplyToVisibleTextViews(void) {
     });
 }
 
+#pragma mark - 字体导入选择器
+
+@interface NAFFontImporter : NSObject <UIDocumentPickerDelegate, UINavigationControllerDelegate>
+@end
+
+@implementation NAFFontImporter
+static NAFFontImporter *gImporter = nil;
+
++ (void)presentFromHost:(UIViewController *)host {
+    gImporter = [[NAFFontImporter alloc] init];
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.data"]
+                                                                                                    inMode:UIDocumentPickerModeImport];
+    picker.delegate = gImporter;
+    picker.modalPresentationStyle = UIModalPresentationFormSheet;
+    [host presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (!url) return;
+
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    NSData *data = [NSData dataWithContentsOfURL:url];
+    if (data.length) {
+        NSURL *folder = NAFFontFolders().firstObject;
+        NSString *fileName = url.lastPathComponent.length ? url.lastPathComponent : @"custom-font";
+        NSURL *dest = [folder URLByAppendingPathComponent:fileName];
+        [data writeToURL:dest atomically:YES];
+
+        NAFResetFontCache();
+        NAFApplyToVisibleTextViews();
+
+        NAFPresentAlert(@"NotesAlignFont",
+                        @"字体已导入；若当前备忘录未立即变化，重新打开该备忘录即可。",
+                        @[[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]]);
+    }
+    if (scoped) [url stopAccessingSecurityScopedResource];
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+}
+@end
+
+#pragma mark - 入口弹窗
+
 static void NAFShowEntryAlert(void) {
     UIAlertAction *apply = [UIAlertAction actionWithTitle:@"点击生效"
                                                     style:UIAlertActionStyleDefault
@@ -326,27 +386,36 @@ static void NAFShowEntryAlert(void) {
         gEnabled = YES;
         NAFApplyToVisibleTextViews();
         NAFPresentAlert(@"NotesAlignFont",
-                        @"已生效：正文两端对齐；若 AlignFont 目录内有字体文件，正文字体也会一并替换。",
+                        @"已生效：正文两端对齐；若目录内有字体文件，正文字体也会一并替换。",
                         @[[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]]);
     }];
+
+    UIAlertAction *importFont = [UIAlertAction actionWithTitle:@"导入字体文件"
+                                                         style:UIAlertActionStyleDefault
+                                                       handler:^(__unused UIAlertAction *action) {
+        UIViewController *host = NAFTopmostViewController();
+        if (host) [NAFFontImporter presentFromHost:host];
+    }];
+
     UIAlertAction *cancel = [UIAlertAction actionWithTitle:@"暂不启用"
                                                     style:UIAlertActionStyleCancel
                                                   handler:nil];
+
     NAFPresentAlert(@"NotesAlignFont",
-                    @"注入成功。点击下方按钮，启用备忘录正文对齐与自定义字体。",
-                    @[apply, cancel]);
+                    @"插件已加载。点击「点击生效」启用备忘录对齐与自定义字体；也可以先从文件 App 导入字体。",
+                    @[apply, importFont, cancel]);
 }
 
 #pragma mark - 入口
 
 __attribute__((constructor))
 static void NAFEntry(void) {
-    if (!NAFInNotes()) return;
-
     NAFSweepTextViews();
+    NAFSwizzleTextStorage();
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         NAFSweepTextViews();
+        NAFSwizzleTextStorage();
         NAFShowEntryAlert();
     });
 
@@ -355,5 +424,6 @@ static void NAFEntry(void) {
                                                        queue:nil
                                                   usingBlock:^(__unused NSNotification *note) {
         NAFSweepTextViews();
+        NAFSwizzleTextStorage();
     }];
 }
