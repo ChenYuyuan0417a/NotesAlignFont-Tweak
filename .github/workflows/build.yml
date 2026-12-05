@@ -10,27 +10,24 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Checkout Theos
-        run: |
-          git clone --depth 1 --recursive https://github.com/theos/theos.git "${HOME}/theos"
-          echo "THEOS=${HOME}/theos" >> "${GITHUB_ENV}"
-
-      - name: Build dylib
+      - name: Compile dylib
         run: |
           set -e
-          make THEOS="${HOME}/theos" DEBUG=0
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "SDK: ${SDK}"
           mkdir -p dist
-          DYLIB="$(find . -type f -name '*.dylib' -not -path './.git/*' | head -n 1)"
-          echo "Built: ${DYLIB}"
-          cp "${DYLIB}" dist/NotesAlignFont.dylib
+          clang -target arm64-apple-ios16.0 -isysroot "${SDK}" -arch arm64 \
+            -dynamiclib -fobjc-arc -Os \
+            -framework Foundation -framework UIKit -framework CoreText \
+            Tweak.mm -o dist/NotesAlignFont.dylib
           ls -la dist
-          otool -L dist/NotesAlignFont.dylib || true
-          lipo -info dist/NotesAlignFont.dylib || true
+          otool -L dist/NotesAlignFont.dylib
+          lipo -info dist/NotesAlignFont.dylib
 
       - name: Publish release asset
         if: success()
