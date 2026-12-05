@@ -4,6 +4,9 @@
 //  纯 Objective-C 运行时方法替换，不依赖 CydiaSubstrate / ElleKit，
 //  编译为独立 dylib，供 TrollStore 注入器载入备忘录进程。
 //
+//  交互方式：备忘录启动后弹出提示框，点「点击生效」按钮启用；
+//  未启用前不改动任何文本。
+//
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -11,6 +14,10 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <mach-o/dyld.h>
+
+#pragma mark - 开关状态
+
+static volatile BOOL gEnabled = NO;
 
 #pragma mark - 进程守卫
 
@@ -25,17 +32,14 @@ static NSArray<NSURL *> *NAFFontFolders(void) {
     NSMutableArray<NSURL *> *folders = [NSMutableArray array];
     NSFileManager *fm = [NSFileManager defaultManager];
 
-    // 1. 备忘录 App Group 容器
     NSURL *group = [fm containerURLForSecurityApplicationGroupIdentifier:@"group.com.apple.notes"];
     if (group) {
         [folders addObject:[group URLByAppendingPathComponent:@"AlignFont" isDirectory:YES]];
     }
 
-    // 2. 备忘录沙盒 Documents
     NSURL *docs = [[NSURL fileURLWithPath:NSHomeDirectory()] URLByAppendingPathComponent:@"Documents/AlignFont" isDirectory:YES];
     [folders addObject:docs];
 
-    // 3. 被注入 dylib 同级目录下的 AlignFont
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         const char *raw = _dyld_get_image_name(i);
         if (!raw) continue;
@@ -88,7 +92,6 @@ static NSString *NAFPickedPostScriptName(void) {
             }
         }
 
-        // fontname.txt 可显式指定 PostScript 名（多个字体时生效）
         NSString *prefName = nil;
         for (NSURL *folder in NAFFontFolders()) {
             NSURL *pref = [folder URLByAppendingPathComponent:@"fontname.txt"];
@@ -123,9 +126,8 @@ static UIFont *NAFReplaceFont(UIFont *original, NSString *psName) {
     return base;
 }
 
-// 把正文段落改为两端对齐；正文字体替换为本地自定义字体（保留字号与粗斜体特征）。
 static NSAttributedString *NAFRewriteAttributedString(NSAttributedString *input) {
-    if (!input || input.length == 0) return input;
+    if (!gEnabled || !input || input.length == 0) return input;
 
     NSString *psName = NAFPickedPostScriptName();
     NSMutableAttributedString *out = [[NSMutableAttributedString alloc] initWithAttributedString:input];
@@ -162,8 +164,8 @@ static NSAttributedString *NAFRewriteAttributedString(NSAttributedString *input)
     return out;
 }
 
-// 新输入文字沿用同样的段落样式与字体。
 static NSDictionary *NAFTypingAttributes(NSDictionary *attrs) {
+    if (!gEnabled) return attrs;
     @try {
         NSMutableDictionary *next = [attrs mutableCopy] ?: [NSMutableDictionary dictionary];
 
@@ -266,6 +268,75 @@ static void NAFSweepTextViews(void) {
     free(list);
 }
 
+#pragma mark - 弹窗与界面操作
+
+static UIWindow *NAFKeyWindow(void) {
+    UIWindow *window = nil;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            if (scene.activationState != UISceneActivationStateForegroundActive) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w.isKeyWindow) { window = w; break; }
+            }
+            if (window) break;
+        }
+    }
+    if (!window) window = [UIApplication sharedApplication].keyWindow;
+    return window;
+}
+
+static void NAFPresentAlert(NSString *title, NSString *message, NSArray<UIAlertAction *> *actions) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *window = NAFKeyWindow();
+        UIViewController *top = window.rootViewController;
+        while (top.presentedViewController) top = top.presentedViewController;
+        if (!top) return;
+
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                     message:message
+                                                              preferredStyle:UIAlertControllerStyleAlert];
+        for (UIAlertAction *action in actions) [alert addAction:action];
+        [top presentViewController:alert animated:YES completion:nil];
+    });
+}
+
+static void NAFCollectTextViews(UIView *view, NSMutableArray<UITextView *> *out) {
+    if (!view) return;
+    if ([view isKindOfClass:[UITextView class]]) [out addObject:(UITextView *)view];
+    for (UIView *sub in view.subviews) NAFCollectTextViews(sub, out);
+}
+
+static void NAFApplyToVisibleTextViews(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *window = NAFKeyWindow();
+        if (!window.rootViewController.view) return;
+        NSMutableArray<UITextView *> *textViews = [NSMutableArray array];
+        NAFCollectTextViews(window.rootViewController.view, textViews);
+        for (UITextView *tv in textViews) {
+            tv.attributedText = NAFRewriteAttributedString(tv.attributedText);
+        }
+    });
+}
+
+static void NAFShowEntryAlert(void) {
+    UIAlertAction *apply = [UIAlertAction actionWithTitle:@"点击生效"
+                                                    style:UIAlertActionStyleDefault
+                                                  handler:^(__unused UIAlertAction *action) {
+        gEnabled = YES;
+        NAFApplyToVisibleTextViews();
+        NAFPresentAlert(@"NotesAlignFont",
+                        @"已生效：正文两端对齐；若 AlignFont 目录内有字体文件，正文字体也会一并替换。",
+                        @[[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]]);
+    }];
+    UIAlertAction *cancel = [UIAlertAction actionWithTitle:@"暂不启用"
+                                                    style:UIAlertActionStyleCancel
+                                                  handler:nil];
+    NAFPresentAlert(@"NotesAlignFont",
+                    @"注入成功。点击下方按钮，启用备忘录正文对齐与自定义字体。",
+                    @[apply, cancel]);
+}
+
 #pragma mark - 入口
 
 __attribute__((constructor))
@@ -273,13 +344,16 @@ static void NAFEntry(void) {
     if (!NAFInNotes()) return;
 
     NAFSweepTextViews();
-    dispatch_async(dispatch_get_main_queue(), ^{
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         NAFSweepTextViews();
-        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
-                                                          object:nil
-                                                           queue:nil
-                                                      usingBlock:^(__unused NSNotification *note) {
-            NAFSweepTextViews();
-        }];
+        NAFShowEntryAlert();
     });
+
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
+                                                      object:nil
+                                                       queue:nil
+                                                  usingBlock:^(__unused NSNotification *note) {
+        NAFSweepTextViews();
+    }];
 }
