@@ -78,7 +78,8 @@ static NSString *NAFPickedPostScriptName(void) {
                 CFArrayRef descs = CTFontManagerCreateFontDescriptorsFromURL((__bridge CFURLRef)url);
                 if (!descs) continue;
                 for (id d in (__bridge NSArray *)descs) {
-                    CFStringRef ps = CTFontDescriptorCopyAttribute((__bridge CTFontDescriptorRef)d, kCTFontNameAttribute);
+                    CFTypeRef raw = CTFontDescriptorCopyAttribute((__bridge CTFontDescriptorRef)d, kCTFontNameAttribute);
+                    CFStringRef ps = (CFStringRef)raw;
                     if (ps) {
                         [psNames addObject:(__bridge_transfer NSString *)ps];
                     }
@@ -239,6 +240,13 @@ static BOOL NAFClassImplementsSelector(Class cls, SEL sel) {
     return found;
 }
 
+static BOOL NAFIsSubclassOf(Class cls, Class superclass) {
+    for (Class c = cls; c; c = class_getSuperclass(c)) {
+        if (c == superclass) return YES;
+    }
+    return NO;
+}
+
 static void NAFSweepTextViews(void) {
     NAFSwizzleSetter([UITextView class]);
     NAFSwizzleTyping([UITextView class]);
@@ -251,7 +259,7 @@ static void NAFSweepTextViews(void) {
     for (int i = 0; i < count; i++) {
         Class c = list[i];
         if (c == [UITextView class]) continue;
-        if (!class_isSubclassOf(c, [UITextView class])) continue;
+        if (!NAFIsSubclassOf(c, [UITextView class])) continue;
         if (NAFClassImplementsSelector(c, @selector(setAttributedText:))) NAFSwizzleSetter(c);
         if (NAFClassImplementsSelector(c, @selector(typingAttributes))) NAFSwizzleTyping(c);
     }
