@@ -7,7 +7,6 @@ on:
 
 permissions:
   contents: write
-  issues: write
 
 jobs:
   build:
@@ -31,7 +30,14 @@ jobs:
           CODE=${PIPESTATUS[0]}
           set -e
           if [ "$CODE" -ne 0 ]; then
-            gh issue create --title "Build log run #${{ github.run_number }}" --body-file build.log || true
+            mkdir -p build-logs
+            cp build.log "build-logs/run-${{ github.run_id }}.log"
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git checkout -b build-log || git checkout build-log
+            git add build-logs
+            git commit -m "build log run ${{ github.run_id }}" || true
+            git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:build-log || true
             exit "$CODE"
           fi
           ls -la dist
