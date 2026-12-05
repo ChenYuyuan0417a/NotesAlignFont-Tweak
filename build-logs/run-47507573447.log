@@ -1,0 +1,7 @@
+Tweak.mm:81:33: error: cannot initialize a variable of type 'CFStringRef' (aka 'const __CFString *') with an rvalue of type 'CFTypeRef _Nullable' (aka 'const void *')
+   81 |                     CFStringRef ps = CTFontDescriptorCopyAttribute((__bridge CTFontDescriptorRef)d, kCTFontNameAttribute);
+      |                                 ^    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Tweak.mm:254:14: error: use of undeclared identifier 'class_isSubclassOf'
+  254 |         if (!class_isSubclassOf(c, [UITextView class])) continue;
+      |              ^~~~~~~~~~~~~~~~~~
+2 errors generated.
