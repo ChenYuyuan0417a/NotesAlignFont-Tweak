@@ -1,0 +1,42 @@
+name: build-dylib
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Checkout Theos
+        run: |
+          git clone --depth 1 --recursive https://github.com/theos/theos.git "${HOME}/theos"
+          echo "THEOS=${HOME}/theos" >> "${GITHUB_ENV}"
+
+      - name: Build dylib
+        run: |
+          set -e
+          make THEOS="${HOME}/theos" DEBUG=0
+          mkdir -p dist
+          DYLIB="$(find . -type f -name '*.dylib' -not -path './.git/*' | head -n 1)"
+          echo "Built: ${DYLIB}"
+          cp "${DYLIB}" dist/NotesAlignFont.dylib
+          ls -la dist
+          otool -L dist/NotesAlignFont.dylib || true
+          lipo -info dist/NotesAlignFont.dylib || true
+
+      - name: Publish release asset
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: NotesAlignFont v1.0.0
+          files: |
+            dist/NotesAlignFont.dylib
